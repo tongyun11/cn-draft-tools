@@ -1,0 +1,21 @@
+# Login state / sessions — never commit
+xhh-home/
+tt-home/
+chrome-profile/
+*.session.json
+session.json
+.env
+.env.*
+
+# Runtime output
+jobs/
+incoming/
+work/
+*.log
+*.pid
+*.lock
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.playwright-cli/
