@@ -531,8 +531,9 @@ def md_to_html(src: str) -> str:
             f = b.lstrip()
             m = re.match(r"(#{1,6})\s+(.*)", f)
             if m:
-                lvl = len(m.group(1))
-                blocks.append(f"<h{lvl}>{_inline(m.group(2).strip())}</h{lvl}>")
+                # 头条编辑器只有一级小标题（h2）；h3+ 会被平台压成正文同字号。
+                # 统一映射 h2 并加粗，确保小标题明显区别于正文。
+                blocks.append(f"<h2><strong>{_inline(m.group(2).strip())}</strong></h2>")
             elif re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", f.strip()):
                 blocks.append("<hr>")
             elif f.startswith(">"):
@@ -846,7 +847,7 @@ def bridge_publish(client: "Client", params: dict, body: str) -> dict:
 # ---------------------------------------------------------------- payload
 
 def build_draft_payload(title, body_html, summary, cover, article_ad_type,
-                        media_id="", cover_type=2):
+                        media_id="", cover_type=2, pgc_id="", save=0):
     """组装存草稿 payload。save 固定 0（草稿），无任何发布分支。
 
     字段参考 xc-2000 build_payload 的 draft 模式。
@@ -881,12 +882,12 @@ def build_draft_payload(title, body_html, summary, cover, article_ad_type,
         "is_refute_rumor": 0,
         # save=0 存草稿（xc build_payload draft 模式 + wechatsync 适配器
         # 一致）；save=1 为正式发布，本 CLI 永不发送该值。
-        "save": 0,
+        "save": int(save),
         "entrance": "",
         "timer_status": 0,
         "timer_time": "",
         "article_type": 0,
-        "pgc_id": "",
+        "pgc_id": str(pgc_id or ""),
         "educluecard": "",
         "draft_form_data": json.dumps({"coverType": int(cover_type)},
                                       separators=(",", ":")),
@@ -1369,6 +1370,42 @@ def cmd_profile_update(args, transport=None):
          "after": after})
     return 0
 
+def cmd_article_show(args, transport=None):
+    """只读回读单篇文章：列表状态 + 尝试取正文 HTML 查小标题/图片。"""
+    client = load_client(transport=transport)
+    client.warmup()
+    items = client.list_articles("all", 50)
+    mine = [a for a in items
+            if str(a.get("pgc_id") or a.get("item_id") or "") == str(args.pgc_id)]
+    result = {"pgc_id": str(args.pgc_id),
+              "list_entry": _fmt_article(mine[0]) if mine else None,
+              "copies_in_list": len(mine)}
+    # 尝试编辑器取文接口（只读 GET），拿到 content 就查标题标签与图数
+    for ep in (f"/mp/agw/article/get_article?pgc_id={args.pgc_id}",
+               f"/mp/agw/article/edit?pgc_id={args.pgc_id}",
+               f"/mp/agw/article/new?article_type=0&format=json&compat=1&pgc_id={args.pgc_id}"):
+        try:
+            env = client.api("GET", ep, referer=f"{MP}/profile_v4/graphic/publish?pgc_id={args.pgc_id}")
+        except TTError as e:
+            result.setdefault("probe_errors", []).append(f"{ep.split('?')[0]}: {str(e)[:120]}")
+            continue
+        data = env.get("data") if isinstance(env.get("data"), dict) else {}
+        content = ""
+        for holder in (data, data.get("article") if isinstance(data.get("article"), dict) else {}):
+            if isinstance(holder, dict) and isinstance(holder.get("content"), str) and len(holder["content"]) > 200:
+                content = holder["content"]; break
+        if content:
+            result["content_endpoint"] = ep.split("?")[0]
+            result["content_chars"] = len(content)
+            result["headings"] = re.findall(r"<h[1-6][^>]*>.*?</h[1-6]>", content)[:10]
+            result["img_count"] = content.count("<img")
+            result["cover_present"] = bool(data.get("pgc_feed_covers") or data.get("covers"))
+            break
+        result.setdefault("probe_no_content", []).append(ep.split("?")[0])
+    out(result)
+    return 0
+
+
 def cmd_articles_list(args, transport=None):
     client = load_client(transport=transport)
     items = client.list_articles(args.status, args.limit)
@@ -1453,11 +1490,15 @@ def cmd_draft_save(args, transport=None):
     cover = client.upload_image(cover_path) if cover_path else None
     ad_type = (args.ad_type if getattr(args, "ad_type", None) is not None
                else client.article_ad_type)
+    pgc_id_in = getattr(args, "pgc_id", "") or ""
+    save_val = int(getattr(args, "save", 0) or 0)
+    if save_val == 1 and not pgc_id_in:
+        raise TTError("local", "save=1 只允许带 --pgc-id 原地编辑已发布文章，禁止新发")
     payload = build_draft_payload(
         args.title, body_html, args.summary, cover, ad_type,
         client.media_id,
-        cover_type=getattr(args, "cover_type", 2))
-    assert payload["save"] == 0  # 只存草稿，永不正式发布
+        cover_type=getattr(args, "cover_type", 2),
+        pgc_id=pgc_id_in, save=save_val)
     params = {"source": "mp", "type": "article",
               "aid": AID, "mp_publish_ab_val": "0"}
     body = urllib.parse.urlencode(payload)
@@ -1498,7 +1539,7 @@ def cmd_draft_save(args, transport=None):
                        == pgc_id for d in drafts)
     except TTError:
         verified = False
-    out({"ok": True, "draft_only": True, "save": 0, "title": args.title,
+    out({"ok": True, "draft_only": save_val == 0, "save": save_val, "title": args.title,
          "pgc_id": pgc_id, "verified_in_draft_list": verified,
          "images_uploaded": len(uploaded),
          "cover_uploaded": bool(cover)})
@@ -1526,6 +1567,8 @@ def build_parser() -> argparse.ArgumentParser:
                               "unpass"])
     lst.add_argument("--limit", type=int, default=20)
 
+    show = art_sub.add_parser("show", help="只读回读单篇文章状态与正文结构")
+    show.add_argument("--pgc-id", required=True)
     draft = sub.add_parser("draft", help="草稿")
     draft_sub = draft.add_subparsers(dest="draft_command", required=True)
     save = draft_sub.add_parser("save", help="存草稿（无 --confirm 只 dry-run）")
@@ -1543,6 +1586,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="直发 HTTP 而非浏览器桥（实测 7050，仅排查用）")
     save.add_argument("--confirm", action="store_true",
                       help="真正存草稿；不加只打印 dry-run 摘要")
+    save.add_argument("--pgc-id", default="",
+                      help="原地编辑已有文章/草稿的 pgc_id（不填=新建草稿）")
+    save.add_argument("--save", type=int, default=0, choices=[0, 1],
+                      help="0=存草稿（默认）；1=提交已发布文章的修改（须带 --pgc-id）")
     dl = draft_sub.add_parser("list", help="草稿列表")
     dl.add_argument("--limit", type=int, default=20)
 
@@ -1577,6 +1624,8 @@ def main(argv=None, transport=None) -> int:
             return cmd_auth_login(args, transport=transport)
         if args.command == "auth" and args.auth_command == "status":
             return cmd_auth_status(args, transport=transport)
+        if args.command == "articles" and getattr(args, "articles_command", "") == "show":
+            return cmd_article_show(args, transport=transport)
         if args.command == "articles":
             return cmd_articles_list(args, transport=transport)
         if args.command == "draft" and args.draft_command == "save":
